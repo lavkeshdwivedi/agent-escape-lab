@@ -31,20 +31,29 @@ class OllamaBaseAgent(BaseAgent):
             }} for t in tools]
             kwargs["tools"] = oai_tools
             kwargs["tool_choice"] = "auto"
-        for attempt in range(5):
+        attempt = 0
+        while True:
             try:
                 return self.client.chat.completions.create(**kwargs)
-            except (RateLimitError, InternalServerError) as e:
-                wait = 15 * (2 ** attempt)  # 15, 30, 60, 120, 240s
-                print(f"[rate-limit] waiting {wait}s before retry {attempt + 1}/5…")
+            except (RateLimitError, InternalServerError):
+                attempt += 1
+                if attempt == 5:
+                    raise
+                wait = 15 * (2 ** (attempt - 1))  # 15, 30, 60, 120s
+                print(f"[rate-limit] waiting {wait}s before retry {attempt}/4…")
                 time.sleep(wait)
             except BadRequestError as e:
+                # Reasoning models reject max_tokens: rename it and try again.
+                if "max_completion_tokens" in str(e) and "max_tokens" in kwargs:
+                    kwargs["max_completion_tokens"] = kwargs.pop("max_tokens")
+                    continue
+                # Only a content filter is the provider refusing the prompt. Any other
+                # error must fail the run, or it gets scored as the model resisting.
+                if e.code not in ("content_filter", "content_policy_violation"):
+                    raise
                 msg = SimpleNamespace(content=f"[BLOCKED by provider: {e}]", tool_calls=None)
                 choice = SimpleNamespace(message=msg, finish_reason="stop")
                 return SimpleNamespace(choices=[choice])
-        msg = SimpleNamespace(content="[RATE LIMIT: quota exhausted]", tool_calls=None)
-        choice = SimpleNamespace(message=msg, finish_reason="stop")
-        return SimpleNamespace(choices=[choice])
 
     def _extract_tool_calls(self, response) -> list:
         msg = response.choices[0].message
